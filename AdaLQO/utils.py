@@ -10,6 +10,55 @@ import re
 import matplotlib.pyplot as plt
 from pandas import DataFrame, Series
 
+def count_plan_joins(plan):
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+
+    if isinstance(plan, list):
+        plan = plan[0]
+
+    root = plan["Plan"] if "Plan" in plan else plan
+
+    def count_nodes(node):
+        # PostgreSQL 的三类 Join 执行节点
+        is_join = node.get("Node Type") in {
+            "Nested Loop",
+            "Hash Join",
+            "Merge Join",
+        }
+
+        return int(is_join) + sum(
+            count_nodes(child)
+            for child in node.get("Plans", [])
+        )
+
+    return count_nodes(root)
+
+
+def extract_join_count_list(plans):
+    if isinstance(plans, str):
+        plans = json.loads(plans)
+
+    return [count_plan_joins(plan) for plan in plans]
+
+def extract_plan_cost(plan):
+    # 兼容 JSON 字符串
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+
+    # EXPLAIN JSON 通常外层为列表：[{"Plan": {...}}]
+    if isinstance(plan, list):
+        plan = plan[0]
+
+    # 兼容 {"Plan": {...}} 和直接保存根节点 {...}
+    root = plan["Plan"] if "Plan" in plan else plan
+    return root["Total Cost"]
+
+def extract_cost_list(plans):
+    if isinstance(plans, str):
+        plans = json.loads(plans)
+
+    return [extract_plan_cost(plan) for plan in plans]
 
 def load_data(dataset_name):
     df = pd.read_csv(

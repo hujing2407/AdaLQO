@@ -5,6 +5,7 @@ from typing import Literal
 from dataclasses import asdict
 
 import numpy as np
+import pandas as pd
 import torch
 from numpy.typing import ArrayLike, NDArray
 from scipy.spatial.distance import cdist, pdist
@@ -924,3 +925,29 @@ if __name__ == "__main__":
         "KL(X || Y):",
         result.featurewise_kl_x_to_y.shape,
     )
+
+def analyze_regret_each_query(model, queries, base_embedding, save_path=False):
+    from sklearn.preprocessing import StandardScaler
+
+    base_embedding = utils.to_numpy(base_embedding)
+    scaler = StandardScaler()
+    scaler.fit(base_embedding)
+
+    rows = []
+    for row in queries.itertuples():
+        query_plans = row.plans
+        cur_embedding = det.embedding_single_query(model, query_plans)
+
+        base_scaled = scaler.transform(base_embedding)
+        cur_scaled = scaler.transform(cur_embedding)
+
+        record = record_regret(model, cur_scaled, base_scaled)
+
+        res = utils.pred_single_query(model, row)
+        record["pred_res"] = res
+        rows.append(record)
+
+    row_df = pd.DataFrame(rows)
+    # row_df.to_csv(save_path, index=False)
+
+    return row_df

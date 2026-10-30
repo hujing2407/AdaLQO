@@ -25,10 +25,10 @@ import bao_server.model as bao_model
 from config import Config
 logger = Config.setup_logging()
 
-INIT_TRAIN_NUM  = 100
-TRIGGER_NUM = 100
+INIT_TRAIN_NUM  = 200
+ALPHA = 0.6
 BUFFER = 'rs'
-BUF_SIZEE = 2000
+BUF_SIZE = 200
 concentration = 0.1
 
 def init_bao_model(train_data):
@@ -58,15 +58,21 @@ def retrain(latest_buffer):
 def main():
     # 1. Load DataSet
     # 1.1 Load all datasets - queries, plans, latecies
+    logger.info('Start loading dataset...')
     df_all = pd.read_pickle("dataset/tpc-ds/data_df.pkl")
-    # df_all = df_all[df_all['latency_list'].map(len) == 13]
-    # print(f"filtered_df.shape:{df_all.shape}")
+    df_all = df_all[df_all['latency_list'].map(len) == 13].reset_index(drop=True)
+    logger.info(f"filtered_df.shape:{df_all.shape}")
 
     # 1.2 Get the testing data
-    cl_data_idx_df = pd.read_pickle("dataset/tpc-ds/data_X_test_t1.1_test0.4.pkl")
+    cl_data_idx_df = pd.read_pickle("dataset/tpc-ds/data_X_test_t0.7_test0.4.pkl")
     cl_data_idx = cl_data_idx_df['query_id']
     cl_df = df_all[df_all["query_id"].isin(cl_data_idx)].copy()
     cl_df = cl_df.drop_duplicates(subset=['query_id'])
+
+    detect_df = df_all[~df_all["query_id"].isin(cl_data_idx)].copy()
+    # detect_df = detect_df.reset_index(drop=True)
+    detect_df = detect_df[INIT_TRAIN_NUM:]
+    logger.info(f"detect_df shape is: {detect_df.shape}")
 
     # temp for debugging code, TODO:// remove later
     cl_df = cl_df.reset_index(drop=True)
@@ -83,10 +89,10 @@ def main():
     base_embedding = det.embedding_plans(bao_ori, X_init_train)
 
     # 3. Predict result with bao_init model
-    # ori_res_list = []
-    # for index, row in cl_df.iterrows():
-    #     res = pred_single_query(bao_ori, row)
-    #     ori_res_list.append(res)
+    ori_res_list = []
+    for index, row in cl_df.iterrows():
+        res = pred_single_query(bao_ori, row)
+        ori_res_list.append(res)
 
     # 4. Create buffer
     latest_buffer = []
@@ -96,8 +102,9 @@ def main():
 
     num_queries_seen_far = 0
     # Add init training queries to the replay buffer
+    logger.info(f"Start continual learing with alpha = {ALPHA}")
     for i in range(len(X_init_train)):
-        if len(latest_buffer) < BUF_SIZEE:
+        if len(latest_buffer) < BUF_SIZE * 13:
             latest_buffer.append((X_init_train[i], y_init_train[i]))
         else:
             random_i = random.uniform(0, 1)
@@ -109,6 +116,7 @@ def main():
     # 5. Continue learning
     from sklearn.preprocessing import StandardScaler
 
+    total_deg_counter = 0
     counter = 0
     cl_res_list = []
     x_train_all = []
@@ -118,7 +126,7 @@ def main():
         X_new = row["plans"]
         y_new = row["latency_list"]
 
-        if counter >= TRIGGER_NUM:
+        if counter/BUF_SIZE >= ALPHA:
             print(f"Retraining when in index :{index}")
             cl_model, base_embedding = retrain(latest_buffer)
             counter = 0
@@ -136,19 +144,16 @@ def main():
         scores["ks_log_pvalue"] = -np.log10(ks_log_pvalue)
 
         selected_scores = { k: scores[k] for k in regret_classifier_features}
-        # selected_scores = {
-        #     k: v
-        #     for k, v in selected_scores.items()
-        #     if isinstance(v, numbers.Number)
-        # }
         selected_scores = pd.DataFrame([selected_scores])
-
-
         is_degrad = regret_classifier.predict(selected_scores)
+        print(f"Query {index} is degrading: {is_degrad}")
 
-        if not is_degrad:
+        res = pred_single_query(cl_model, row)
+
+        # if not is_degrad:
+        if res["bao_latency"] / res["optimal_latency"] < 5.01:
             for i in range(len(X_new)):
-                if len(latest_buffer) < BUF_SIZEE:
+                if len(latest_buffer) < BUF_SIZE * 13:
                     latest_buffer.append((X_new[i], y_new[i]))
                 else:
                     random_i = random.uniform(0, 1)
@@ -156,21 +161,22 @@ def main():
                         latest_buffer.pop(random.randint(0, len(X_init_train)-1))
                         latest_buffer.append((X_new[i], y_new[i]))
                 num_queries_seen_far += 1
-            counter += 1
         else:
+            # logger.info(f"Query {index} degradation is detected!")
             latest_buffer.append((X_new[i], y_new[i]))
-            if len(latest_buffer) > BUF_SIZEE:
-                latest_buffer = latest_buffer[len(latest_buffer) - BUF_SIZEE:]
+            if len(latest_buffer) > BUF_SIZE * 13:
+                latest_buffer = latest_buffer[len(latest_buffer) - BUF_SIZE:]
             counter += 1
+            total_deg_counter += 1
 
-        res = pred_single_query(cl_model, row)
         cl_res_list.append(res)
 
     # ori_res = pd.DataFrame(ori_res_list)
     cl_res = pd.DataFrame(cl_res_list)
     # ori_res.to_csv(f"ori_res.csv")
-    cl_res.to_csv(f"cl_res_counter{TRIGGER_NUM}_buf{BUF_SIZEE}_{BUFFER}.csv")
-
+    cl_res.to_csv(f"results/latency/cl_res_alpha{ALPHA}_buf{BUF_SIZE}_{BUFFER}.csv")
+    logger.info(f"total_deg_counter:{total_deg_counter}")
+    logger.info("Save the result as CSV file!")
 
 if __name__ == "__main__":
     main()

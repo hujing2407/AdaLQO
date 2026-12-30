@@ -1,12 +1,64 @@
+from typing import Any
+
 import numpy as np
 import json
 from pathlib import Path
 import pandas as pd
+import torch
 import ast
 import re
 import matplotlib.pyplot as plt
 from pandas import DataFrame, Series
 
+def count_plan_joins(plan):
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+
+    if isinstance(plan, list):
+        plan = plan[0]
+
+    root = plan["Plan"] if "Plan" in plan else plan
+
+    def count_nodes(node):
+        # PostgreSQL 的三类 Join 执行节点
+        is_join = node.get("Node Type") in {
+            "Nested Loop",
+            "Hash Join",
+            "Merge Join",
+        }
+
+        return int(is_join) + sum(
+            count_nodes(child)
+            for child in node.get("Plans", [])
+        )
+
+    return count_nodes(root)
+
+
+def extract_join_count_list(plans):
+    if isinstance(plans, str):
+        plans = json.loads(plans)
+
+    return [count_plan_joins(plan) for plan in plans]
+
+def extract_plan_cost(plan):
+    # 兼容 JSON 字符串
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+
+    # EXPLAIN JSON 通常外层为列表：[{"Plan": {...}}]
+    if isinstance(plan, list):
+        plan = plan[0]
+
+    # 兼容 {"Plan": {...}} 和直接保存根节点 {...}
+    root = plan["Plan"] if "Plan" in plan else plan
+    return root["Total Cost"]
+
+def extract_cost_list(plans):
+    if isinstance(plans, str):
+        plans = json.loads(plans)
+
+    return [extract_plan_cost(plan) for plan in plans]
 
 def load_data(dataset_name):
     df = pd.read_csv(
@@ -92,31 +144,39 @@ def get_training_data(df: DataFrame):
     return X, y
 
 
-def prediction(model, data):
+def pred_many(model, queries):
     results = []
-    for _, row in data.iterrows():
-        plans = row["plans"]
-        latencies = row["latency_list"]
-        preds = model.predict(plans)
-        chosen_idx = np.argmin(preds)
-        best_idx = np.argmin(latencies)
-        result = {
-            "query_id": row["query_id"],
-            "bao_latency":
-                latencies[chosen_idx],
-            "best_latency":
-                latencies[best_idx],
-            "default_latency":
-                latencies[0],
-            "regret":
-                latencies[chosen_idx]
-                / latencies[best_idx],
-        }
-
+    for _, query in queries.iterrows():
+        result = pred_single_query(model, query)
         results.append(result)
     res = pd.DataFrame(results)
     # res.to_csv(save_path, index=False)
     return res
+
+def pred_single_query(model, query) -> dict:
+    if hasattr(query, "_fields"):  # itertuples() 返回的 namedtuple
+        query_id = query.query_id
+        plans = query.plans
+        latencies = query.latency_list
+    else:  # pandas Series / dict
+        query_id = query["query_id"]
+        plans = query["plans"]
+        latencies = query["latency_list"]
+
+    preds = model.predict(plans)
+
+    chosen_idx = np.argmin(preds)
+    optimal_idx = np.argmin(latencies)
+
+    return {
+        "query_id": query_id,
+        "chosen_idx": int(chosen_idx),
+        "optimal_idx": int(optimal_idx),
+        "bao_latency": latencies[chosen_idx],
+        "optimal_latency": latencies[optimal_idx],
+        "default_latency": latencies[0],
+        "regret": latencies[chosen_idx]/ latencies[optimal_idx]
+    }
 
 
 def plot_res(phase_name, pre_results, save_path):
@@ -204,24 +264,29 @@ def get_results_by_tile(all_performs, tile='mean'):
 
     return avg_error
 
+def to_numpy(x):
+    if torch.is_tensor(x):
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
 
-def write_results(buffer, buffer_size, is_imbalance, result_per_seed):
-    avg_mean, avg_median, avg_max = 0, 0, 0
-    for seed in result_per_seed:
-        avg_mean += result_per_seed[seed]['mean']
-        avg_median += result_per_seed[seed]['median']
-        avg_max += result_per_seed[seed]['max']
+def to_tensor(x, device):
+    if torch.is_tensor(x):
+        return x.detach().to(device=device, dtype=torch.float32)
 
-    avg_mean = avg_mean / len(result_per_seed)
-    avg_median = avg_median / len(result_per_seed)
-    avg_max = avg_max / len(result_per_seed)
+    return torch.as_tensor(x, dtype=torch.float32, device=device)
 
-    overall_performance = {'mean': avg_mean, 'median': avg_median, 'max': avg_max}
-
-    result_json = {"buffer": buffer, "size": buffer_size, "overall_performance": overall_performance,
-                   "result_per_seed": result_per_seed}
-
-    file_name = "./cost_result_imb_{}.txt".format(str(is_imbalance))
-    with open(file_name, "a") as f:
-        f.write("{}\n".format(json.dumps(result_json)))
-        f.flush()
+def parse_ks_result(value):
+    if pd.isna(value):
+        return np.nan, np.nan
+    value = str(value)
+    stat_match = re.search(
+        r"statistic\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
+        value
+    )
+    pvalue_match = re.search(
+        r"pvalue\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
+        value
+    )
+    ks_stat = float(stat_match.group(1)) if stat_match else np.nan
+    ks_pvalue = float(pvalue_match.group(1)) if pvalue_match else np.nan
+    return ks_stat, ks_pvalue
